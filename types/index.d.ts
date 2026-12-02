@@ -33,12 +33,20 @@ export type Reply = {
   showOriginal?: boolean
 }
 
-export type Bridge = {
+/** What the person typed for each prompt sent in English; kept with the conversation. */
+export type SentPrompts = {
   prompts: Record<string, SentPrompt>
+  /** Hashes, oldest first, for trimming. */
+  order: string[]
+}
+
+export type Bridge = {
+  /** Where versions up to 0.3.7 kept the prompts: read once at start, moved to `prompts`. */
+  prompts?: Record<string, SentPrompt>
   replies: Record<string, Reply>
   /** Transcript row uuid → reply hash. */
   byRow: Record<string, string>
-  /** Hashes of prompts and replies, oldest first, for trimming. */
+  /** Hashes of replies, oldest first, for trimming. */
   order: string[]
 }
 
@@ -52,6 +60,8 @@ declare module 'claude-code' {
       /** The button's last translation, until a prompt is sent. */
       draft: Shaped<Draft | null>
       bridge: Shaped<Bridge>
+      /** Written with `lasts: "transcript"`, so a restart or a resume brings it back. */
+      prompts: Shaped<SentPrompts>
     }
   }
 }

@@ -55,6 +55,7 @@ Then set an API key (below) and start a new session.
 **Reading the conversation**
 
 - Your translated messages show the English that was sent. Turn on **中文原文** to see the Chinese you wrote; turn it off to go back to the English.
+- The Chinese originals are kept with the conversation: they survive a restart, an update of Claude Code and a resumed session, and `/clear` drops them. This needs Claude Code 2.1.334 or later; earlier versions keep them only while the session's process runs. Reply translations are not kept: after a restart, press **中文译文** to translate again.
 - Turn on **中文译文** under a reply to read it in Chinese; turn it off for the English original.
 - Subagent output is not translated.
 
@@ -106,6 +107,8 @@ Fill in the key and start a new session. The data directory survives plugin upda
 ## Privacy
 
 Translated prompts and replies are sent to the translation endpoint (Alibaba Cloud by default). They may contain code, file paths and project details; decide whether that is acceptable for your work.
+
+The Chinese prompts you write are stored in the local transcript file (under `~/.claude/projects/`), which Claude can read with its own tools.
 
 ## Development
 

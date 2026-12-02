@@ -55,6 +55,7 @@ claude plugin install zh-en-bridge --marketplace REXKEV214/zh-en-bridge --scope 
 **看消息**
 
 - 用译文发出的消息显示实际发出去的英文，点亮 **中文原文** 可以看你写的中文，再点一下回到英文。
+- 中文原文跟着对话记录保存：Claude Code 重启、升级或恢复会话后还在，`/clear` 之后清空。这需要 Claude Code 2.1.334 或更新的版本，更早的版本只在当前会话进程里保留。回复的中文译文不保存，重启后点 **中文译文** 重新翻译。
 - 点亮回复下面的 **中文译文** 显示中文，再点一下显示英文原文。
 - 子代理的输出不翻译。
 
@@ -106,6 +107,8 @@ cp .env.example ~/.claude/plugins/data/zh-en-bridge-zh-en-bridge/.env
 ## 隐私
 
 被翻译的 prompt 和回复会发到翻译接口（默认是阿里云）。里面可能有代码、路径和项目细节，请自行判断能不能发。
+
+你写的中文 prompt 会存进本机的对话记录文件（`~/.claude/projects/` 下），Claude 用自己的工具能读到。
 
 ## 开发
 

@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { HttpResponse, On } from 'claude-code'
 
+import { trimPrompts } from '../hooks/register'
+
 const ZH = '帮我看一下 `hooks/register.tsx` 里的重试逻辑有没有问题'
 const EN = 'Please check whether the retry logic in `hooks/register.tsx` has any problems'
 const REPLY =
@@ -584,4 +586,125 @@ test('Chinese only inside quotes calls nothing; a > line inside a code fence is 
   await translateBox($, () => clock.settle())
   expect(asks.length).toBe(1)
   expect(asks[0]?.body.messages[1]?.content).toContain(`<text>\n${fenced}\n</text>`)
+})
+
+/** The plugin's own hash of a text, so a test can lay out what it stored. */
+async function hashOf(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text.trim()))
+  return Array.from(new Uint8Array(digest).slice(0, 12), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+type Write = { plugin: string; key: string; value: unknown; lasts?: string }
+
+/**
+ * Stands for the host's state of this plugin: `seeded` values are there before
+ * the session starts (a resume, or what an earlier version held in memory);
+ * every write is recorded.
+ */
+function host(on: On, seeded: Record<string, { shape: string; value: unknown }> = {}) {
+  const writes: Write[] = []
+  on('state.get', async (_, e, next) => {
+    const stood = await next(e)
+    const seed = e.plugin === 'zh-en-bridge' ? seeded[e.key] : undefined
+    // Until the plugin writes the key, it reads what was there before.
+    return seed && stood.value?.version === 0 ? { value: { value: seed, version: 0 } } : stood
+  })
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'zh-en-bridge') {
+      writes.push({ plugin: e.plugin, key: e.key, value: e.value, ...(e.lasts ? { lasts: e.lasts } : {}) })
+    }
+    return next(e)
+  })
+  return { writes }
+}
+
+test('the Chinese is kept with the conversation; reply translations are not', { options: OPTIONS }, async ($, on) => {
+  const { writes } = host(on)
+  const { clock } = engine(on, { draft: ZH })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await translateBox($, () => clock.settle())
+  await $.prompt.submit(typed(EN))
+  const user = await $.ui.mount(row('UserMessage', 'u-k1', EN))
+  await press(user, '中文原文')
+  expect(await shown(user)).toBe(ZH)
+  await user.unmount()
+  await $.session.append(reply('row-k1'))
+  await clock.settle()
+
+  const prompts = writes.filter(w => w.key === 'prompts')
+  expect(prompts.length).toBe(2)
+  expect(prompts.every(w => w.lasts === 'transcript')).toBe(true)
+  expect(JSON.stringify(prompts[0]?.value)).toContain(ZH)
+  expect(JSON.stringify(prompts[1]?.value)).toContain('"showChinese":true')
+  expect(writes.filter(w => w.lasts).every(w => w.key === 'prompts')).toBe(true)
+  expect(writes.some(w => w.key === 'bridge' && JSON.stringify(w.value).includes(ZH))).toBe(false)
+})
+
+test('after a restart the kept Chinese is back on its row', { options: OPTIONS }, async ($, on) => {
+  const hash = await hashOf(EN)
+  host(on, { prompts: { shape: 'prompts-1', value: { prompts: { [hash]: { zh: ZH, isEdited: true } }, order: [hash] } } })
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const user = await $.ui.mount(row('UserMessage', 'u-back', EN))
+  expect(await shown(user)).toBe(EN)
+  expect((await user.find({ type: 'Text', text: /经你修改后发送/ })) !== undefined).toBe(true)
+  await press(user, '中文原文')
+  expect(await shown(user)).toBe(ZH)
+  await user.unmount()
+})
+
+test('prompts an earlier version held in memory move to the kept record at start', { options: OPTIONS }, async ($, on) => {
+  const hash = await hashOf(EN)
+  const OLD_EN = 'An older prompt that went out in English.'
+  const oldHash = await hashOf(OLD_EN)
+  const { writes } = host(on, {
+    bridge: {
+      shape: 'bridge-1',
+      value: {
+        prompts: { [oldHash]: { zh: '更早的一条中文' }, [hash]: { zh: ZH } },
+        replies: { r1: { source: REPLY, status: 'done', text: REPLY_ZH } },
+        byRow: { 'row-old': 'r1' },
+        order: [oldHash, 'r1', hash],
+      },
+    },
+  })
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const moved = writes.find(w => w.key === 'prompts')
+  expect(moved?.lasts).toBe('transcript')
+  expect((moved?.value as { value: { order: string[] } }).value.order).toEqual([oldHash, hash])
+  const bridge = writes.filter(w => w.key === 'bridge').at(-1)?.value as { value: { prompts?: unknown; order: string[] } }
+  expect(bridge.value.prompts).toBeUndefined()
+  expect(bridge.value.order).toEqual(['r1'])
+
+  const user = await $.ui.mount(row('UserMessage', 'u-moved', EN))
+  await press(user, '中文原文')
+  expect(await shown(user)).toBe(ZH)
+  await user.unmount()
+  const answer = await $.ui.mount(row('AssistantMessage', 'row-old', REPLY))
+  expect(await shown(answer)).toBe(REPLY_ZH)
+  await answer.unmount()
+})
+
+test('the kept record stays under the size a kept value may have, newest first', async () => {
+  const prompts: Record<string, { zh: string }> = {}
+  const order: string[] = []
+  for (let i = 0; i < 60; i++) {
+    prompts[`h${i}`] = { zh: `第${i}条：` + '长'.repeat(3000) }
+    order.push(`h${i}`)
+  }
+  const kept = trimPrompts({ prompts, order })
+  expect(JSON.stringify(kept).length).toBeLessThanOrEqual(90_000)
+  expect(kept.order.at(-1)).toBe('h59')
+  expect(Object.keys(kept.prompts).sort()).toEqual([...kept.order].sort())
+
+  const many = trimPrompts({
+    prompts: Object.fromEntries(Array.from({ length: 450 }, (_, i) => [`m${i}`, { zh: '短' }])),
+    order: Array.from({ length: 450 }, (_, i) => `m${i}`),
+  })
+  expect(many.order.length).toBe(400)
+  expect(many.order[0]).toBe('m50')
+
+  expect(trimPrompts({ prompts: { big: { zh: '大'.repeat(95_000) } }, order: ['big'] }).order).toEqual([])
 })

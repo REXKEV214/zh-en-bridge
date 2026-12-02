@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { Bridge, Draft, Reply, SentPrompt } from '../types'
+import type { Bridge, Draft, Reply, SentPrompt, SentPrompts } from '../types'
 import { ACTIONS, takeActions } from './actions'
 
 /**
@@ -11,6 +11,8 @@ import { ACTIONS, takeActions } from './actions'
  */
 const ENV_FILES = ['.claude/plugins/data/zh-en-bridge-zh-en-bridge/.env']
 const KEEP = 400
+/** The kept prompts' size as JSON, under the engine's 100,000 characters for a value kept with the conversation. */
+const KEEP_CHARS = 90_000
 /** A reply not translated yet gets the button once its prose holds this many English words. */
 const MIN_WORDS = 20
 /** Who may have typed a prompt: the person, at a terminal, the desktop app or a remote. */
@@ -47,10 +49,20 @@ const LANGUAGE_SECTION = {
 const translatingAtom = atom({ plugin: 'zh-en-bridge', key: 'translating' } as const, false, { shape: 'translating-1' })
 const englishTurnAtom = atom({ plugin: 'zh-en-bridge', key: 'englishTurn' } as const, false, { shape: 'englishTurn-1' })
 const draftAtom = atom({ plugin: 'zh-en-bridge', key: 'draft' } as const, null as Draft | null, { shape: 'draft-2' })
+/** Reply translations, for this process only: a restart drops them and a press asks again. */
 const bridgeAtom = atom(
   { plugin: 'zh-en-bridge', key: 'bridge' } as const,
-  { prompts: {}, replies: {}, byRow: {}, order: [] } as Bridge,
+  { replies: {}, byRow: {}, order: [] } as Bridge,
   { shape: 'bridge-1' },
+)
+/**
+ * What the person typed, the one record nothing could rebuild: every write
+ * says `lasts: "transcript"`, so a restart, a resume or a fork brings it back.
+ */
+const promptsAtom = atom(
+  { plugin: 'zh-en-bridge', key: 'prompts' } as const,
+  { prompts: {}, order: [] } as SentPrompts,
+  { shape: 'prompts-1' },
 )
 
 async function hashOf(text: string): Promise<string> {
@@ -120,14 +132,22 @@ export function unwrap(answer: string, source: string): string {
 function trim(b: Bridge): Bridge {
   if (b.order.length <= KEEP) return b
   const dropped = new Set(b.order.slice(0, b.order.length - KEEP))
-  const prompts = { ...b.prompts }
   const replies = { ...b.replies }
-  for (const h of dropped) {
-    delete prompts[h]
-    delete replies[h]
-  }
+  for (const h of dropped) delete replies[h]
   const byRow = Object.fromEntries(Object.entries(b.byRow).filter(([, h]) => !dropped.has(h)))
-  return { prompts, replies, byRow, order: b.order.slice(-KEEP) }
+  return { ...b, replies, byRow, order: b.order.slice(-KEEP) }
+}
+
+/** Drops the oldest prompts past `KEEP`, then while the JSON is over `KEEP_CHARS`; a newest one over it alone is not kept. */
+export function trimPrompts(p: SentPrompts): SentPrompts {
+  let order = p.order.filter(h => p.prompts[h]).slice(-KEEP)
+  const pick = () => ({ prompts: Object.fromEntries(order.map(h => [h, p.prompts[h] as SentPrompt])), order })
+  let kept = pick()
+  while (order.length && JSON.stringify(kept).length > KEEP_CHARS) {
+    order = order.slice(1)
+    kept = pick()
+  }
+  return kept
 }
 
 function withOrder(b: Bridge, hash: string): string[] {
@@ -309,7 +329,30 @@ async function ensureReply($: EngineInterface, options: PluginOptions, hash: str
 async function remember($: EngineInterface, zh: string, sent: string, isEdited: boolean) {
   const hash = await hashOf(sent)
   const one: SentPrompt = { zh, ...(isEdited ? { isEdited: true } : {}) }
-  await update($, bridgeAtom, cur => trim({ ...cur, prompts: { ...cur.prompts, [hash]: one }, order: withOrder(cur, hash) }))
+  await update(
+    $,
+    promptsAtom,
+    cur => trimPrompts({ prompts: { ...cur.prompts, [hash]: one }, order: [...cur.order.filter(h => h !== hash), hash] }),
+    { lasts: 'transcript' },
+  )
+}
+
+/** Moves the prompts an earlier version kept in `bridge` (in memory only) to `prompts`, which lasts. */
+async function movePrompts($: EngineInterface) {
+  const old = await read($, bridgeAtom)
+  const legacy = old.prompts ?? {}
+  const hashes = [...old.order.filter(h => legacy[h]), ...Object.keys(legacy).filter(h => !old.order.includes(h))]
+  if (!hashes.length) return
+  await update(
+    $,
+    promptsAtom,
+    cur => trimPrompts({ prompts: { ...legacy, ...cur.prompts }, order: [...hashes.filter(h => !cur.prompts[h]), ...cur.order] }),
+    { lasts: 'transcript' },
+  )
+  await update($, bridgeAtom, cur => {
+    const { prompts = {}, ...rest } = cur
+    return { ...rest, order: cur.order.filter(h => !prompts[h]) }
+  })
 }
 
 /** Puts the English in the prompt box; where the surface has no box a plugin can write, the band holds it. */
@@ -377,6 +420,7 @@ async function sendDraft($: EngineInterface) {
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
+    await movePrompts($)
     // A reload drops calls in flight: mark them failed so a press retries.
     await update($, bridgeAtom, cur => {
       let out = cur
@@ -436,17 +480,22 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
-    const bridge = await read($, bridgeAtom)
+    const kept = await read($, promptsAtom)
     const hash = await hashOf(e.props.text)
-    const sent = bridge.prompts[hash]
+    const sent = kept.prompts[hash]
     if (!sent) return next(e)
 
     const { Box, Text, Button } = $.ui.resolve(e)
     const toggle = async () => {
-      await update($, bridgeAtom, cur => {
-        const one = cur.prompts[hash]
-        return one ? { ...cur, prompts: { ...cur.prompts, [hash]: { ...one, showChinese: !one.showChinese } } } : cur
-      })
+      await update(
+        $,
+        promptsAtom,
+        cur => {
+          const one = cur.prompts[hash]
+          return one ? { ...cur, prompts: { ...cur.prompts, [hash]: { ...one, showChinese: !one.showChinese } } } : cur
+        },
+        { lasts: 'transcript' },
+      )
     }
     const drawn = sent.showChinese ? await next({ ...e, props: { ...e.props, text: sent.zh } }) : await next(e)
     return (
